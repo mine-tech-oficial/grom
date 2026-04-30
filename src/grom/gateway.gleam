@@ -1,5 +1,5 @@
 import gleam/dynamic/decode
-import gleam/erlang/process.{type Subject}
+import gleam/erlang/process.{type Name, type Subject}
 import gleam/float
 import gleam/http
 import gleam/http/request.{type Request}
@@ -2410,14 +2410,79 @@ pub fn with_shards(
   Builder(..builder, shard_count: Some(count))
 }
 
-pub fn start(
+pub fn supervised(
   builder: Builder(state),
-) -> Result(actor.Started(Subject(Message)), actor.StartError) {
+  name: Name(Message),
+) -> supervision.ChildSpecification(static_supervisor.Supervisor) {
   let shard_count = case builder.shard_count {
     Some(count) -> count
     None -> builder.data.recommended_shards
   }
 
+  static_supervisor.new(static_supervisor.RestForOne)
+  |> static_supervisor.add(
+    supervision.worker(fn() { start_gateway(builder, name, shard_count) }),
+  )
+  |> static_supervisor.add(shard_spawner_manager(builder, name, shard_count))
+  |> static_supervisor.supervised()
+}
+
+pub fn start(
+  builder: Builder(state),
+  name: process.Name(Message),
+) -> Result(actor.Started(static_supervisor.Supervisor), actor.StartError) {
+  let shard_count = case builder.shard_count {
+    Some(count) -> count
+    None -> builder.data.recommended_shards
+  }
+
+  static_supervisor.new(static_supervisor.RestForOne)
+  |> static_supervisor.add(
+    supervision.worker(fn() { start_gateway(builder, name, shard_count) }),
+  )
+  |> static_supervisor.add(shard_spawner_manager(builder, name, shard_count))
+  |> static_supervisor.start()
+}
+
+fn start_gateway(
+  builder: Builder(state),
+  name: process.Name(Message),
+  shard_count: Int,
+) {
+  actor.new_with_initialiser(1000, fn(subject) {
+    use user_state <- result.try(builder.init(subject))
+
+    let state =
+      Gateway(
+        user_state:,
+        identify: builder.identify,
+        data: builder.data,
+        event_handler: builder.handler,
+        shard_count:,
+        shards: [],
+        all_ready: None,
+      )
+
+    // i have no idea whether this is actually required
+    let selector =
+      process.new_selector()
+      |> process.select(subject)
+
+    actor.initialised(state)
+    |> actor.selecting(selector)
+    |> actor.returning(subject)
+    |> Ok
+  })
+  |> actor.on_message(on_gateway_message)
+  |> actor.named(name)
+  |> actor.start
+}
+
+fn shard_spawner_manager(
+  builder: Builder(state),
+  name: Name(Message),
+  shard_count: Int,
+) {
   let max_concurrency =
     builder.data.session_start_limits.max_identify_requests_per_5_seconds
   let supervisor = static_supervisor.new(static_supervisor.OneForOne)
@@ -2440,50 +2505,13 @@ pub fn start(
       })
     })
 
-  actor.new_with_initialiser(1000, fn(subject) {
-    use user_state <- result.try(builder.init(subject))
-
-    let state =
-      Gateway(
-        user_state:,
-        identify: builder.identify,
-        data: builder.data,
-        event_handler: builder.handler,
-        shard_count:,
-        shards: [],
-        all_ready: None,
-      )
-
-    // i have no idea whether this is actually required
-    let selector =
-      process.new_selector()
-      |> process.select(subject)
-
-    let supervisor =
-      bucketed_shards
-      |> list.flatten
-      |> list.fold(supervisor, fn(supervisor, shard) {
-        supervisor
-        |> static_supervisor.add(supervised_shard_spawner(
-          builder,
-          shard,
-          subject,
-        ))
-      })
-
-    use _supervisor <- result.try(
-      supervisor
-      |> static_supervisor.start
-      |> result.map_error(string.inspect),
-    )
-
-    actor.initialised(state)
-    |> actor.selecting(selector)
-    |> actor.returning(subject)
-    |> Ok
+  bucketed_shards
+  |> list.flatten
+  |> list.fold(supervisor, fn(supervisor, shard) {
+    supervisor
+    |> static_supervisor.add(supervised_shard_spawner(builder, shard, name))
   })
-  |> actor.on_message(on_gateway_message)
-  |> actor.start
+  |> static_supervisor.supervised
 }
 
 /// Returns the ID of the shard that will handle an event from a specified guild.
@@ -2624,15 +2652,15 @@ fn on_gateway_message(
 fn supervised_shard_spawner(
   builder: Builder(user_state),
   shard: BucketedShard,
-  subject: Subject(Message),
+  name: Name(Message),
 ) -> supervision.ChildSpecification(Subject(ShardSpawnerMessage)) {
-  supervision.supervisor(fn() { new_shard_spawner(builder, shard, subject) })
+  supervision.worker(fn() { new_shard_spawner(builder, shard, name) })
 }
 
 fn new_shard_spawner(
   builder: Builder(user_state),
   shard: BucketedShard,
-  subject: Subject(Message),
+  name: Name(Message),
 ) -> Result(actor.Started(Subject(ShardSpawnerMessage)), actor.StartError) {
   actor.new_with_initialiser(50, fn(subject) {
     let selector =
@@ -2653,19 +2681,20 @@ fn new_shard_spawner(
     |> actor.returning(subject)
     |> Ok
   })
-  |> actor.on_message(on_shard_spawner_message(builder, shard, subject))
+  |> actor.on_message(on_shard_spawner_message(builder, shard, name))
   |> actor.start
 }
 
 fn on_shard_spawner_message(
   builder: Builder(user_state),
   shard: BucketedShard,
-  subject: Subject(Message),
+  name: Name(Message),
 ) -> fn(a, ShardSpawnerMessage) -> actor.Next(Nil, b) {
   fn(_state, message: ShardSpawnerMessage) {
     case message {
       StartConnection -> {
-        let result = start_connection(builder, shard, subject)
+        let result =
+          start_connection(builder, shard, process.named_subject(name))
         case result {
           Ok(_) -> actor.continue(Nil)
           Error(err) -> actor.stop_abnormal(string.inspect(err))
@@ -2807,7 +2836,7 @@ fn resume(connection_state: Connection, resuming_info: ResumingInfo) -> Nil {
   // AHHHHHHHHH THIS IS SO FUCKING UGLY
   // BUT NO TYPE ANNOTATIONS KILLS MY LSP
   // HERE'S THE VERSION WITHOUT THEM
-  // 
+  //
   // use websocket <-
   //   fn(next) {
   //     case websocket_result {
